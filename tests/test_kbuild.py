@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import types
+from unittest import mock
 
 import pytest
 
@@ -688,6 +689,185 @@ class TestKselftestBuildReport:
 
         assert kbuild._kselftest_suite_results(kselftest_result) == [
             ("build.kselftest.accel", kselftest_result),
+        ]
+
+
+class TestKselftestLegacyBuildFailures:
+    def test_partial_build_with_real_make_output(self, tmp_path):
+        kbuild = _suite_artifacts(tmp_path, ["memfd", "accel"], [])
+        output = tmp_path / "kernel_build" / "kselftest"
+        output.mkdir(parents=True)
+        makefile = tmp_path / "Makefile"
+        makefile.write_text(
+            "all: $(OUTPUT)/memfd/memfd_test "
+            "$(OUTPUT)/memfd/run_fuse_test.sh $(OUTPUT)/accel/test_accel\n"
+            "$(OUTPUT)/memfd/memfd_test:\n\tfalse\n"
+            "$(OUTPUT)/memfd/run_fuse_test.sh $(OUTPUT)/accel/test_accel:\n"
+            "\tmkdir -p $(@D)\n\ttouch $@\n",
+            encoding="utf-8",
+        )
+        run = subprocess.run(
+            ["make", "-k", "-f", str(makefile), f"OUTPUT={output}", "all"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        assert run.returncode == 2
+        af_dir = tmp_path / "artifacts"
+        (af_dir / "build_kselftest.log").write_text(
+            run.stdout + run.stderr, encoding="utf-8"
+        )
+        files = [
+            str(p.relative_to(output)) for p in output.rglob("*") if p.is_file()
+        ]
+        assert "memfd/run_fuse_test.sh" in files
+        assert "memfd/memfd_test" not in files
+        (af_dir / "kselftest_metadata.json").write_text(
+            json.dumps({"artifacts": {"kselftest": files}}), encoding="utf-8"
+        )
+
+        assert kbuild._kselftest_suite_results("pass") == [
+            ("build.kselftest.memfd", "fail"),
+            ("build.kselftest.accel", "pass"),
+        ]
+
+    def test_submit_preserves_suite_failure_and_kernel_success(
+        self, tmp_path, monkeypatch
+    ):
+        kbuild = _suite_artifacts(
+            tmp_path,
+            ["memfd", "accel"],
+            ["memfd/run_fuse_test.sh", "accel/test_accel"],
+        )
+        output = tmp_path / "kernel_build" / "kselftest"
+        (tmp_path / "artifacts" / "build_kselftest.log").write_text(
+            f"make[1]: *** [../lib.mk:151: {output}/memfd/memfd_test] Error 1\n",
+            encoding="utf-8",
+        )
+        kbuild._kselftest = True
+        kbuild._dtbs_check = False
+        kbuild._api_config = None
+        kbuild._api_token = None
+        kbuild._apijobname = "kbuild"
+        kbuild._node = {
+            "id": "parent",
+            "name": "kbuild",
+            "kind": "job",
+            "path": ["checkout", "kbuild"],
+            "data": {},
+        }
+        api = mock.Mock()
+        api.node.get.return_value = kbuild._node.copy()
+        helper = mock.Mock()
+        monkeypatch.setattr(kernelci.api, "get_api", lambda *_: api)
+        monkeypatch.setattr(kernelci.api.helper, "APIHelper", lambda _: helper)
+        monkeypatch.setattr(kbuild, "_update_metadata", mock.Mock())
+        monkeypatch.setattr(
+            kbuild, "upload_metadata", lambda: "https://example.org/metadata"
+        )
+        monkeypatch.setattr(
+            kbuild,
+            "upload_artifacts",
+            lambda: {
+                "kernel": "https://example.org/Image",
+                "kselftest_tar_xz": "https://example.org/kselftest.tar.xz",
+            },
+        )
+
+        results = kbuild.submit(0)
+
+        assert results["node"]["result"] == "pass"
+        suites = results["child_nodes"][0]["child_nodes"]
+        assert {s["node"]["name"]: s["node"]["result"] for s in suites} == {
+            "build.kselftest.memfd": "fail",
+            "build.kselftest.accel": "pass",
+        }
+        helper.submit_results.assert_called_once_with(results, kbuild._node)
+
+    @pytest.mark.parametrize(
+        "logfile", ["build_kselftest.log", "build_kselftest_stderr.log"]
+    )
+    @pytest.mark.parametrize(
+        "root", ["kernel_build/kselftest", "linux/tools/testing/selftests"]
+    )
+    def test_nested_failure_belongs_to_the_most_specific_suite(
+        self, tmp_path, logfile, root
+    ):
+        kbuild = _suite_artifacts(
+            tmp_path,
+            ["net", "net/mptcp", "network"],
+            ["net/config", "net/mptcp/settings", "network/config"],
+        )
+        (tmp_path / "artifacts" / logfile).write_text(
+            f"make[2]: *** [../../lib.mk:151: {tmp_path}/{root}/"
+            "net/mptcp/./mptcp_connect] Error 1\n",
+            encoding="utf-8",
+        )
+
+        assert kbuild._kselftest_suite_results("pass") == [
+            ("build.kselftest.net", "pass"),
+            ("build.kselftest.net.mptcp", "fail"),
+            ("build.kselftest.network", "pass"),
+        ]
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "make[1]: *** [../lib.mk:151: {output}/memfd-old/test] Error 1",
+            "make[1]: *** [../lib.mk:151: /unrelated/memfd/test] Error 1",
+            "make[1]: *** [../lib.mk:151: {output}/../memfd/test] Error 1",
+            "make[1]: *** [Makefile:42: all] Error 2",
+            "memfd_test.c:64:14: error: implicit declaration of function 'open'",
+            "example: make[1]: *** [../lib.mk:151: {output}/memfd/test] Error 1",
+            "make[1]: *** [../lib.mk:151: {output}/memfd/test] Error 0",
+            "make[1]: [../lib.mk:151: {output}/memfd/test] Error 1 (ignored)",
+            "make[1]: *** [../lib.mk:151: {output}/memfd/test] Error 1 (ignored)",
+        ],
+    )
+    def test_unattributed_diagnostics_do_not_fail_an_installed_suite(
+        self, tmp_path, message
+    ):
+        kbuild = _suite_artifacts(tmp_path, ["memfd"], ["memfd/test"])
+        output = tmp_path / "kernel_build" / "kselftest"
+        (tmp_path / "artifacts" / "build_kselftest.log").write_text(
+            message.format(output=output) + "\n", encoding="utf-8"
+        )
+
+        assert kbuild._kselftest_suite_results("pass") == [
+            ("build.kselftest.memfd", "pass"),
+        ]
+
+    @pytest.mark.parametrize("version", [None, "", "2", "\ufffd"])
+    def test_legacy_failure_with_unusable_report(self, tmp_path, version):
+        kbuild = _suite_artifacts(
+            tmp_path, ["memfd"], ["memfd/config"], version=version
+        )
+        output = tmp_path / "kernel_build" / "kselftest"
+        (tmp_path / "artifacts" / "build_kselftest.log").write_bytes(
+            b"\xff\n"
+            + f"make[1]: *** [../lib.mk:151: {output}/memfd/memfd_test] "
+            "Error 1\n".encode()
+        )
+
+        assert kbuild._kselftest_suite_results("pass") == [
+            ("build.kselftest.memfd", "fail"),
+        ]
+
+    def test_native_report_takes_precedence_over_log(self, tmp_path):
+        kbuild = _suite_artifacts(
+            tmp_path,
+            ["memfd"],
+            ["memfd/memfd_test"],
+            records=[("all", "memfd", 0), ("install", "memfd", 0)],
+        )
+        output = tmp_path / "kernel_build" / "kselftest"
+        (tmp_path / "artifacts" / "build_kselftest.log").write_text(
+            f"make[1]: *** [../lib.mk:151: {output}/memfd/memfd_test] Error 1\n",
+            encoding="utf-8",
+        )
+
+        assert kbuild._kselftest_suite_results("pass") == [
+            ("build.kselftest.memfd", "pass"),
         ]
 
 

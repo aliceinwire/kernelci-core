@@ -143,6 +143,14 @@ KSELFTEST_BUILD_REPORT = "build_kselftest_report.tsv"
 KSELFTEST_BUILD_REPORT_VERSION_FILE = "kselftest_report_version.txt"
 KSELFTEST_BUILD_REPORT_VERSION = "1"
 
+# A failed GNU make recipe with an absolute target can be attributed to a
+# selftest suite even when an older kernel does not write a build report.
+KSELFTEST_MAKE_FAILURE = re.compile(
+    r"^(?:\S*/)?g?make(?:\[\d+\])?: \*\*\* "
+    r"\[(?:[^\]\n]*: )?(?P<target>/[^\]\n]+)\] "
+    r"Error [1-9][0-9]*\s*$"
+)
+
 # first argument stdout+stderr, second argument stderr only
 REDIR = " > >(tee {}) 2> >(tee {} >&1)"
 
@@ -1279,6 +1287,50 @@ trap 'case $stage in
                 statuses.setdefault(owner, []).append(status)
         return statuses or None
 
+    def _kselftest_build_failures(self, expected):
+        """Find explicit make failures in suites without a native report.
+
+        Only absolute recipe targets under the selftest output or source
+        directory identify a suite reliably. Compiler diagnostics and
+        unqualified targets do not establish which suite failed. A missing
+        diagnostic does not establish success, so this only adds failures
+        to the legacy installed-file check.
+        """
+        roots = tuple(
+            os.path.normpath(path) + os.sep
+            for path in (
+                os.path.join(self._workspace, "kernel_build", "kselftest"),
+                os.path.join(self._srcdir, "tools", "testing", "selftests"),
+            )
+        )
+        failed = set()
+        for filename in ("build_kselftest.log", "build_kselftest_stderr.log"):
+            try:
+                with open(
+                    os.path.join(self._af_dir, filename),
+                    encoding="utf-8",
+                    errors="replace",
+                ) as log:
+                    for line in log:
+                        match = KSELFTEST_MAKE_FAILURE.match(line)
+                        if not match:
+                            continue
+                        target = os.path.normpath(match["target"])
+                        for root in roots:
+                            if not target.startswith(root):
+                                continue
+                            owner = next(
+                                self._kselftest_matching_targets(
+                                    target[len(root) :], expected
+                                ),
+                                None,
+                            )
+                            if owner:
+                                failed.add(owner)
+            except OSError:
+                continue
+        return failed
+
     def _kselftest_suite_results(self, kselftest_result):
         """Derive per-suite kselftest build results.
 
@@ -1292,9 +1344,10 @@ trap 'case $stage in
           - skip: every step succeeded but the suite installed nothing,
             as for suites of other architectures
 
-        Without a report the result is presence-based:
-          - pass: the suite's files are present in the built tarball
-          - fail: the suite was expected but produced no installed files
+        Without a report, explicit make failures in the build logs take
+        precedence over installed-file presence:
+          - fail: a recipe target in the suite failed, or no files installed
+          - pass: files installed and no attributable recipe failure found
 
         In both cases every suite is 'skip' when the kernel build failed, so
         kselftest was never attempted, and 'fail' when no tarball was built.
@@ -1302,10 +1355,10 @@ trap 'case $stage in
         Reads the artifacts emitted by _build_kselftest_tuxmake():
         'kselftest_targets.txt' (the expected suite list),
         'kselftest_metadata.json' (tuxmake metadata whose top-level
-        'artifacts.kselftest' lists every file in the tarball) and the build
-        report with its version file. Returns an empty list when the
-        expected suite list can't be determined, so the caller falls back to
-        a single aggregate kselftest node.
+        'artifacts.kselftest' lists every file in the tarball), the build
+        report with its version file, and the build logs. Returns an empty
+        list when the expected suite list can't be determined, so the caller
+        falls back to a single aggregate kselftest node.
         """
         targets_path = os.path.join(self._af_dir, "kselftest_targets.txt")
         try:
@@ -1335,8 +1388,17 @@ trap 'case $stage in
             built_files = []
         targets = set(expected)
         statuses = self._kselftest_build_report(targets)
-        mode = "build report" if statuses is not None else "installed files"
+        mode = (
+            "build report"
+            if statuses is not None
+            else "installed files and build logs"
+        )
         print(f"[_kselftest_suite_results] Using {mode}")
+        failed = (
+            self._kselftest_build_failures(targets)
+            if statuses is None
+            else set()
+        )
 
         installed = set()
         for path in built_files:
@@ -1350,7 +1412,9 @@ trap 'case $stage in
         return [
             (
                 name,
-                self._kselftest_suite_result(
+                "fail"
+                if suite in failed
+                else self._kselftest_suite_result(
                     suite, suite in installed, statuses
                 ),
             )
