@@ -45,6 +45,7 @@ import kernelci.api
 import kernelci.api.helper
 import kernelci.config
 import kernelci.config.storage
+import kernelci.kselftest_make
 import kernelci.storage
 
 CIP_CONFIG_URL = "https://gitlab.com/cip-project/cip-kernel/cip-kernel-config/-/raw/master/{branch}/{config}"  # noqa
@@ -142,6 +143,7 @@ KSELFTEST_NO_ARTIFACT_TARGETS = set()
 KSELFTEST_BUILD_REPORT = "build_kselftest_report.tsv"
 KSELFTEST_BUILD_REPORT_VERSION_FILE = "kselftest_report_version.txt"
 KSELFTEST_BUILD_REPORT_VERSION = "1"
+KSELFTEST_LEGACY_BUILD_REPORT = "build_kselftest_legacy_report.tsv"
 
 # A failed GNU make recipe with an absolute target can be attributed to a
 # selftest suite even when an older kernel does not write a build report.
@@ -1192,6 +1194,8 @@ trap 'case $stage in
         report = os.path.join(self._af_dir, KSELFTEST_BUILD_REPORT)
         self.addcmd(f": > {report}", False)
         cmd_parts.append(f"KSFT_BUILD_REPORT={report}")
+        self._stage_kselftest_reporter()
+        cmd_parts.append('"${kci_kselftest_make_args[@]}"')
         kselftest_cmd = " ".join(cmd_parts) + REDIR.format(
             self._af_dir + "/build_kselftest.log",
             self._af_dir + "/build_kselftest_stderr.log",
@@ -1225,17 +1229,42 @@ trap 'case $stage in
             f"> {self._af_dir}/kselftest_targets.txt 2>/dev/null || true",
             False,
         )
-        # Record the format of the build report. The variable is empty for
-        # kernels that cannot write one.
+        self.addcmd("cd ..")
+
+    def _stage_kselftest_reporter(self):
+        """Collect suite statuses when the kernel lacks a usable reporter."""
+        version = os.path.join(
+            self._af_dir, KSELFTEST_BUILD_REPORT_VERSION_FILE
+        )
+        report = os.path.join(self._af_dir, KSELFTEST_LEGACY_BUILD_REPORT)
+        wrapper = os.path.join(self._workspace, "kselftest_make.py")
+        source = os.path.join(self._srcdir, "tools", "testing", "selftests")
+        # Probe before building so native reports do not need a wrapper.
         self.addcmd(
             "make -sC tools/testing/selftests --no-print-directory "
             "--eval='__kci_report_version: ; "
             "@echo $(KSFT_BUILD_REPORT_VERSION)' __kci_report_version "
-            f"> {self._af_dir}/{KSELFTEST_BUILD_REPORT_VERSION_FILE} "
-            "2>/dev/null",
+            f"> {shlex.quote(version)} 2>/dev/null",
             False,
         )
-        self.addcmd("cd ..")
+        self.addcmd(f"rm -f -- {shlex.quote(report)}")
+        self.addcmd("kci_kselftest_make_args=()")
+        self.addcmd(
+            f'if [ "$(tail -n 1 {shlex.quote(version)})" != '
+            f"{shlex.quote(KSELFTEST_BUILD_REPORT_VERSION)} ]; then"
+        )
+        # An empty collector report is meaningful: no suite has completed.
+        # Keep it separate from native reports and historical log fallback.
+        self.addcmd(f": > {shlex.quote(report)}")
+        with open(kernelci.kselftest_make.__file__, encoding="utf-8") as stream:
+            script = stream.read()
+        self.addcmd(
+            f"cat > {shlex.quote(wrapper)} <<'__KCI_KSELFTEST_MAKE__'\n"
+            f"{script}\n__KCI_KSELFTEST_MAKE__"
+        )
+        make = shlex.join(["python3", wrapper, source, report])
+        self.addcmd(f"kci_kselftest_make_args=({shlex.quote('MAKE=' + make)})")
+        self.addcmd("fi")
 
     @staticmethod
     def _kselftest_matching_targets(path, targets):
@@ -1286,6 +1315,43 @@ trap 'case $stage in
             if owner:
                 statuses.setdefault(owner, []).append(status)
         return statuses or None
+
+    def _kselftest_legacy_build_report(self, expected):
+        """Read collected statuses, requiring both build and install records.
+
+        A missing file permits the historical log fallback. An empty,
+        incomplete or malformed collector report never establishes success.
+        """
+        path = os.path.join(self._af_dir, KSELFTEST_LEGACY_BUILD_REPORT)
+        try:
+            with open(path, encoding="utf-8") as stream:
+                lines = stream.read().splitlines()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError):
+            return {}
+
+        records = {}
+        for line in lines:
+            fields = line.split("\t")
+            if len(fields) != 3 or fields[0] not in ("all", "install"):
+                return {}
+            try:
+                status = int(fields[2])
+            except ValueError:
+                return {}
+            owner = next(
+                self._kselftest_matching_targets(fields[1], expected), None
+            )
+            if owner:
+                phases = records.setdefault(owner, {})
+                phases.setdefault(fields[0], []).append(status)
+        return {
+            suite: phases["all"] + phases["install"]
+            if phases.keys() == {"all", "install"}
+            else [1]
+            for suite, phases in records.items()
+        }
 
     def _kselftest_build_failures(self, expected):
         """Find explicit make failures in suites without a native report.
@@ -1344,8 +1410,10 @@ trap 'case $stage in
           - skip: every step succeeded but the suite installed nothing,
             as for suites of other architectures
 
-        Without a report, explicit make failures in the build logs take
-        precedence over installed-file presence:
+        Legacy kernels use collected suite exit statuses with the same
+        rules, requiring both build and installation records. For older
+        artifacts without either report, explicit make failures in the
+        build logs take precedence over installed-file presence:
           - fail: a recipe target in the suite failed, or no files installed
           - pass: files installed and no attributable recipe failure found
 
@@ -1378,21 +1446,31 @@ trap 'case $stage in
 
         # Files in the built tarball, from tuxmake's metadata.json. The key
         # is absent when no tarball was produced (nothing built).
-        built_files = []
+        built_files = None
         meta_path = os.path.join(self._af_dir, "kselftest_metadata.json")
         try:
             with open(meta_path, "r") as f:
                 meta = json.load(f)
-            built_files = meta.get("artifacts", {}).get("kselftest", [])
-        except (OSError, ValueError):
-            built_files = []
+            built_files = meta.get("artifacts", {}).get("kselftest")
+        except (OSError, ValueError, AttributeError):
+            pass
+        if not isinstance(built_files, list) or any(
+            not isinstance(path, str) for path in built_files
+        ):
+            built_files = None
         targets = set(expected)
         statuses = self._kselftest_build_report(targets)
-        mode = (
-            "build report"
-            if statuses is not None
-            else "installed files and build logs"
-        )
+        mode = "build report"
+        if statuses is None:
+            statuses = self._kselftest_legacy_build_report(targets)
+            if statuses is not None and built_files is None:
+                # Missing artifact evidence is not a successful empty build.
+                return [(name, "fail") for name in names]
+            mode = (
+                "collected build report"
+                if statuses is not None
+                else "installed files and build logs"
+            )
         print(f"[_kselftest_suite_results] Using {mode}")
         failed = (
             self._kselftest_build_failures(targets)
@@ -1401,7 +1479,7 @@ trap 'case $stage in
         )
 
         installed = set()
-        for path in built_files:
+        for path in built_files or []:
             directory = path.removeprefix("./").rpartition("/")[0]
             for suite in self._kselftest_matching_targets(directory, targets):
                 installed.add(suite)

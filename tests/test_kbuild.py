@@ -910,7 +910,7 @@ class TestKselftestBuildDir:
             if s.startswith("tuxmake --runtime=null")
             and "kselftest" in s.split()
         ]
-        (truncate,) = [i for i, s in enumerate(steps) if s.startswith(": >")]
+        truncate = steps.index(f": > {report} || true")
 
         assert f"KSFT_BUILD_REPORT={report}" in steps[kselftest].split()
         assert steps[truncate] == f": > {report} || true"
@@ -921,7 +921,7 @@ class TestKselftestBuildDir:
                 f"> {tmp_path}/artifacts/kselftest_report_version.txt "
                 "2>/dev/null || true"
             )
-            for s in steps[kselftest:]
+            for s in steps[:kselftest]
         )
 
     def test_no_kept_kernel_tree_without_kselftest(self, tmp_path, monkeypatch):
